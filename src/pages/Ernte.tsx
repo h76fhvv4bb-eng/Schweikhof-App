@@ -6,12 +6,12 @@ import { useAuth } from '../lib/auth';
 import { useAnbau, useErnten, useFelder, useHofobjekte, useLager, usePartner, useVerrechneteAbgaben } from '../lib/daten';
 import { chf, datum, ha, heuteIso, menge, zahlAus } from '../lib/format';
 import { csvHerunterladen, csvZahl } from '../lib/export';
-import { ABGABEARTEN, BALLENARTEN, ERNTEPRODUKTE, LEISTUNGEN, type ErnteAbnehmer, type ErnteProdukt, rollenText } from '../lib/typen';
+import { ABGABEARTEN, ERNTEPRODUKTE, LEISTUNGEN, type ErnteAbnehmer, type ErnteProdukt, rollenText } from '../lib/typen';
 import { Icon } from '../components/Icon';
 import { RichtpreisWahl } from '../components/RichtpreisWahl';
 import { NEU, NeuerPartnerDialog } from '../components/Schnellanlage';
+import { ERNTEFORMEN, formAus, formAusProdukt, istBallen, type Ernteform } from '../lib/ernteform';
 
-const BALLENPRODUKTE = new Set(['Heu', 'Emd', 'Grassilage', 'Stroh']);
 const GRAS = new Set(['Heu', 'Emd', 'Grassilage', 'Gras frisch']);
 /** Produkte, bei denen zusätzlich Stroh anfällt */
 const MIT_STROH = new Set(['Getreide', 'Raps', 'Eiweisserbsen']);
@@ -257,8 +257,8 @@ export function ErnteListe() {
 
 type ProduktZeile = {
   produkt: ErnteProdukt['produkt'];
+  form: Ernteform;
   ballen: string;
-  ballenart: string;
   kg_je_ballen: string;
   menge_kg: string;
   feuchte: string;
@@ -284,7 +284,7 @@ type AbnehmerZeile = {
 };
 
 const neuesProdukt = (produkt: ErnteProdukt['produkt']): ProduktZeile => ({
-  produkt, ballen: '', ballenart: produkt === 'Stroh' ? 'Quaderballen' : 'Rundballen', kg_je_ballen: '', menge_kg: '', feuchte: '', qualitaet: '',
+  produkt, form: formAusProdukt(produkt), ballen: '', kg_je_ballen: '', menge_kg: '', feuchte: '', qualitaet: '',
 });
 
 const neueAbgabe = (produkt_index: number): AbnehmerZeile => ({
@@ -350,7 +350,8 @@ export function ErnteFormular() {
     });
     setProdukte(
       e.ernte_produkte.map((p) => ({
-        produkt: p.produkt, ballen: zuText(p.ballen), ballenart: p.ballenart ?? 'Rundballen', kg_je_ballen: '', menge_kg: zuText(p.menge_kg),
+        produkt: p.produkt, form: formAus(p), ballen: zuText(p.ballen),
+        kg_je_ballen: p.ballen && p.menge_kg != null ? String(Math.round(Number(p.menge_kg) / p.ballen)) : '', menge_kg: zuText(p.menge_kg),
         feuchte: zuText(p.feuchte_prozent), qualitaet: p.qualitaet ?? '',
       })),
     );
@@ -367,11 +368,11 @@ export function ErnteFormular() {
 
   // Feldfläche und erstes Produkt vorschlagen
   useEffect(() => {
-    if (!neu || !feld) return;
+    if (!neu || !feld || !anbau.isSuccess) return;
     const vorgabe = feld.id === suche.get('feld') ? suche.get('ha') : null; // bearbeitete Teilfläche
     setW((v) => ({ ...v, flaeche_ha: vorgabe || (Number(feld.flaeche_m2) / 10000).toFixed(2).replace(/\.?0+$/, '') }));
     setProdukte((p) => (p.length ? p : [neuesProdukt(produktAusKultur(kulturName, 1))]));
-  }, [feld, kulturName, neu]);
+  }, [feld, kulturName, neu, anbau.isSuccess]);
 
   const setKopf = (k: keyof typeof w) => (e: { target: { value: string } }) => setW({ ...w, [k]: e.target.value });
   const aendereProdukt = (i: number, teil: Partial<ProduktZeile>) =>
@@ -379,9 +380,15 @@ export function ErnteFormular() {
       produkte.map((p, j) => {
         if (j !== i) return p;
         const n = { ...p, ...teil };
-        // kg aus Ballen × kg je Ballen
-        if (('ballen' in teil || 'kg_je_ballen' in teil) && zahlAus(n.kg_je_ballen) != null && zahlAus(n.ballen) != null)
-          n.menge_kg = String(Math.round(zahlAus(n.kg_je_ballen)! * zahlAus(n.ballen)!));
+        // anderes Produkt: übliche Ernteform vorschlagen
+        if ('produkt' in teil && !('form' in teil)) n.form = formAusProdukt(n.produkt);
+        if (!istBallen(n.form)) return { ...n, ballen: '', kg_je_ballen: '' };
+        const b = zahlAus(n.ballen);
+        // kg total = Ballen × kg je Ballen; wird das Total eingegeben, das Ballengewicht nachrechnen
+        if ('menge_kg' in teil) {
+          const kg = zahlAus(n.menge_kg);
+          n.kg_je_ballen = kg != null && b ? String(Math.round(kg / b)) : n.kg_je_ballen;
+        } else if (zahlAus(n.kg_je_ballen) != null && b != null) n.menge_kg = String(Math.round(zahlAus(n.kg_je_ballen)! * b));
         return n;
       }),
     );
@@ -430,7 +437,10 @@ export function ErnteFormular() {
     setFehler(null);
     if (!w.feld_id) return setFehler('Bitte ein Feld wählen.');
     if (!produkte.length) return setFehler('Bitte mindestens ein Produkt erfassen.');
-    for (const p of produkte) if (zahlAus(p.ballen) == null && zahlAus(p.menge_kg) == null) return setFehler(`Bei «${p.produkt}» Anzahl Ballen oder kg angeben.`);
+    for (const p of produkte) {
+      if (istBallen(p.form) && zahlAus(p.ballen) == null) return setFehler(`Bei «${p.produkt}» die Anzahl ${p.form} angeben.`);
+      if (!istBallen(p.form) && zahlAus(p.menge_kg) == null) return setFehler(`Bei «${p.produkt}» die Menge in kg angeben.`);
+    }
     for (const [i, p] of produkte.entries()) {
       const abg = abnehmer.filter((a) => a.produkt_index === i);
       const b = abg.reduce((s, a) => s + (zahlAus(a.ballen) ?? 0), 0);
@@ -456,8 +466,8 @@ export function ErnteFormular() {
         bemerkungen: w.bemerkungen.trim() || null,
         produkte: produkte.map((p) => ({
           produkt: p.produkt,
-          ballen: zahlAus(p.ballen),
-          ballenart: zahlAus(p.ballen) != null ? p.ballenart : null,
+          ballen: istBallen(p.form) ? zahlAus(p.ballen) : null,
+          ballenart: istBallen(p.form) ? p.form : null,
           menge_kg: zahlAus(p.menge_kg),
           feuchte_prozent: zahlAus(p.feuchte),
           qualitaet: p.qualitaet.trim() || null,
@@ -589,26 +599,58 @@ export function ErnteFormular() {
                   ))}
                 </select>
               </label>
-              <label className="feld-label">
-                Ballen {BALLENPRODUKTE.has(p.produkt) ? '' : '(falls gepresst)'}
-                <input className="eingabe" inputMode="numeric" value={p.ballen} onChange={(e) => aendereProdukt(i, { ballen: e.target.value })} />
-              </label>
-              <label className="feld-label">
-                Ballenart
-                <select className="eingabe" value={p.ballenart} onChange={(e) => aendereProdukt(i, { ballenart: e.target.value })} disabled={!p.ballen}>
-                  {BALLENARTEN.map((x) => (
-                    <option key={x}>{x}</option>
+              <div className="flex flex-col gap-1.5 sm:col-span-4">
+                <span className="feld-label">Wie geerntet?</span>
+                <div className="flex flex-wrap gap-1.5" role="group" aria-label="Wie geerntet">
+                  {ERNTEFORMEN.map((x) => (
+                    <button
+                      key={x.form}
+                      type="button"
+                      aria-pressed={p.form === x.form}
+                      onClick={() => aendereProdukt(i, { form: x.form })}
+                      className={`min-h-10 rounded-full border-2 px-3 text-[13px] font-extrabold ${p.form === x.form ? 'border-hof bg-hof text-white' : 'border-linie bg-white text-text'}`}
+                    >
+                      {x.text}
+                    </button>
                   ))}
-                </select>
-              </label>
-              <label className="feld-label">
-                kg je Ballen (optional)
-                <input className="eingabe" inputMode="decimal" value={p.kg_je_ballen} onChange={(e) => aendereProdukt(i, { kg_je_ballen: e.target.value })} placeholder="z. B. 250" />
-              </label>
-              <label className="feld-label">
-                Gewicht total (kg)
-                <input className="eingabe" inputMode="decimal" value={p.menge_kg} onChange={(e) => aendereProdukt(i, { menge_kg: e.target.value })} />
-              </label>
+                </div>
+              </div>
+              {istBallen(p.form) ? (
+                <>
+                  <label className="feld-label">
+                    Anzahl {p.form}
+                    <input className="eingabe" inputMode="numeric" value={p.ballen} onChange={(e) => aendereProdukt(i, { ballen: e.target.value })} />
+                  </label>
+                  <label className="feld-label">
+                    kg je Ballen
+                    <input className="eingabe" inputMode="decimal" value={p.kg_je_ballen} onChange={(e) => aendereProdukt(i, { kg_je_ballen: e.target.value })} placeholder="z. B. 250" />
+                  </label>
+                  <label className="feld-label">
+                    Gewicht total (kg)
+                    <input className="eingabe" inputMode="decimal" value={p.menge_kg} onChange={(e) => aendereProdukt(i, { menge_kg: e.target.value })} placeholder="= Ballen × kg" />
+                  </label>
+                </>
+              ) : (
+                <>
+                  <label className="feld-label">
+                    Menge total (kg)
+                    <input className="eingabe" inputMode="decimal" value={p.menge_kg} onChange={(e) => aendereProdukt(i, { menge_kg: e.target.value })} />
+                  </label>
+                  <label className="feld-label">
+                    oder kg pro ha
+                    <input
+                      className="eingabe"
+                      inputMode="decimal"
+                      disabled={!flaecheHa}
+                      value={flaecheHa && kg != null ? String(Math.round(kg / flaecheHa)) : ''}
+                      onChange={(e) => {
+                        const je = zahlAus(e.target.value);
+                        aendereProdukt(i, { menge_kg: je != null && flaecheHa ? String(Math.round(je * flaecheHa)) : '' });
+                      }}
+                    />
+                  </label>
+                </>
+              )}
               <label className="feld-label">
                 Feuchte (%)
                 <input className="eingabe" inputMode="decimal" value={p.feuchte} onChange={(e) => aendereProdukt(i, { feuchte: e.target.value })} />
@@ -902,6 +944,6 @@ export function ErnteFormular() {
 /** Name des automatisch angelegten Lagerartikels (wie in der Datenbank) */
 function lagerName(p: ProduktZeile | undefined, a: AbnehmerZeile, jahr: number, ort?: string) {
   if (!p) return '';
-  const ballen = zahlAus(a.ballen) != null && zahlAus(p.ballen) != null;
-  return `${p.produkt}${ballen ? ` ${p.ballenart}` : ''} ${jahr}${ort ? ` – ${ort}` : ''}`;
+  const ballen = zahlAus(a.ballen) != null && zahlAus(p.ballen) != null && istBallen(p.form);
+  return `${p.produkt}${ballen ? ` ${p.form}` : ''} ${jahr}${ort ? ` – ${ort}` : ''}`;
 }

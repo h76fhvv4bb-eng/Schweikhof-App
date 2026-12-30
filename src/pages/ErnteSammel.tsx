@@ -5,10 +5,12 @@ import { supabase, fehlertext } from '../lib/supabase';
 import { useAuth } from '../lib/auth';
 import { useAnbau, useErnten, useFelder, useHofobjekte, usePartner } from '../lib/daten';
 import { chf, ha, heuteIso, zahlAus } from '../lib/format';
-import { ABGABEARTEN, BALLENARTEN, ERNTEPRODUKTE, LEISTUNGEN, type Ernte, type ErnteProdukt, rollenText } from '../lib/typen';
+import { ABGABEARTEN, ERNTEPRODUKTE, LEISTUNGEN, type Ernte, type ErnteProdukt, rollenText } from '../lib/typen';
 import { Icon } from '../components/Icon';
 import { NEU, NeuerPartnerDialog } from '../components/Schnellanlage';
 import { produktAusKultur } from './Ernte';
+import { FeldWahl } from '../components/FeldWahl';
+import { ERNTEFORMEN, formAus, formAusProdukt, istBallen, verteilen, type Ernteform } from '../lib/ernteform';
 
 const MIT_STROH = new Set(['Getreide', 'Raps', 'Eiweisserbsen']);
 const zahl = (n: number) => n.toLocaleString('de-CH');
@@ -16,9 +18,14 @@ const zuText = (n: number | null | undefined) => (n == null ? '' : String(n));
 const haText = (m2: number) => (m2 / 10000).toFixed(2).replace(/\.?0+$/, '');
 
 type Abgabemodus = 'keine' | (typeof ABGABEARTEN)[number];
+/** Menge je Feld eintragen, als Ertrag pro ha oder als Total, das nach Fläche verteilt wird */
+type Eingabe = 'feld' | 'ha' | 'total';
 interface Spalte {
   produkt: ErnteProdukt['produkt'];
-  ballenart: string;
+  form: Ernteform;
+  eingabe: Eingabe;
+  /** Ballen bzw. kg pro ha oder total (bei eingabe ≠ feld) */
+  wert: string;
   kg_je_ballen: string;
   abgabe: Abgabemodus;
   partner_id: string;
@@ -39,8 +46,8 @@ interface Dienst {
   kosten_ha: string;
 }
 
-const neueSpalte = (produkt: ErnteProdukt['produkt'], ballenart?: string | null): Spalte => ({
-  produkt, ballenart: ballenart ?? (produkt === 'Stroh' ? 'Quaderballen' : 'Rundballen'), kg_je_ballen: '', abgabe: 'keine', partner_id: '', lagerort_id: '',
+const neueSpalte = (produkt: ErnteProdukt['produkt'], form?: Ernteform, eingabe: Eingabe = 'feld'): Spalte => ({
+  produkt, form: form ?? formAusProdukt(produkt), eingabe, wert: '', kg_je_ballen: '', abgabe: 'keine', partner_id: '', lagerort_id: '',
   preis: '', preis_einheit: 'je Ballen',
 });
 
@@ -77,7 +84,7 @@ export function ErnteSammel() {
     initialisiert.current = true;
     const namen: Spalte[] = [];
     for (const e of geladen)
-      for (const p of e.ernte_produkte) if (!namen.some((s) => s.produkt === p.produkt)) namen.push(neueSpalte(p.produkt, p.ballenart));
+      for (const p of e.ernte_produkte) if (!namen.some((s) => s.produkt === p.produkt)) namen.push(neueSpalte(p.produkt, formAus(p)));
     setSpalten(namen);
     setZeilen(
       geladen.map((e) => ({
@@ -110,7 +117,7 @@ export function ErnteSammel() {
       })
       .filter((x): x is { feld_id: string; ha: string } => !!x);
     if (!eintraege.length) return;
-    const sp = [neueSpalte(produktAusKultur(kulturJeFeld.get(eintraege[0].feld_id) ?? undefined, 1))];
+    const sp = [neueSpalte(produktAusKultur(kulturJeFeld.get(eintraege[0].feld_id) ?? undefined, 1), undefined, eintraege.length > 1 ? 'total' : 'feld')];
     setSpalten(sp);
     setZeilen(eintraege.map((e) => ({ feld_id: e.feld_id, datum: params.get('datum') ?? heuteIso(), flaeche_ha: e.ha, werte: sp.map(() => ({ ballen: '', kg: '' })) })));
     const partnerId = params.get('dl_partner');
@@ -124,20 +131,28 @@ export function ErnteSammel() {
   const aktiveFelder = (felder.data ?? []).filter((f) => f.status !== 'aufgegeben' && f.status !== 'zusammengeführt');
   const feld = (id: string) => felder.data?.find((f) => f.id === id);
 
-  function feldUmschalten(id: string) {
-    if (zeilen.some((z) => z.feld_id === id)) return setZeilen(zeilen.filter((z) => z.feld_id !== id));
-    const f = feld(id);
+  function felderSetzen(ids: string[], an: boolean) {
+    if (!an) return setZeilen(zeilen.filter((z) => !ids.includes(z.feld_id)));
+    const neu = ids.filter((id) => !zeilen.some((z) => z.feld_id === id));
+    if (!neu.length) return;
     let sp = spalten;
     if (!sp.length) {
-      sp = [neueSpalte(produktAusKultur(kulturJeFeld.get(id) ?? undefined, Number(schnitt) || 1))];
+      sp = [neueSpalte(produktAusKultur(kulturJeFeld.get(neu[0]) ?? undefined, Number(schnitt) || 1), undefined, 'total')];
       setSpalten(sp);
     }
-    setZeilen([...zeilen, { feld_id: id, datum, flaeche_ha: f ? haText(Number(f.flaeche_m2)) : '', werte: sp.map(() => ({ ballen: '', kg: '' })) }]);
+    setZeilen([
+      ...zeilen,
+      ...neu.map((id) => {
+        const f = feld(id);
+        return { feld_id: id, datum, flaeche_ha: f ? haText(Number(f.flaeche_m2)) : '', werte: sp.map(() => ({ ballen: '', kg: '' })) };
+      }),
+    ]);
   }
+  const feldUmschalten = (id: string) => felderSetzen([id], !zeilen.some((z) => z.feld_id === id));
 
   function spalteHinzu(produkt: ErnteProdukt['produkt']) {
     if (spalten.length >= 3) return;
-    setSpalten([...spalten, neueSpalte(produkt)]);
+    setSpalten([...spalten, neueSpalte(produkt, undefined, bearbeiten ? 'feld' : 'total')]);
     setZeilen(zeilen.map((z) => ({ ...z, werte: [...z.werte, { ballen: '', kg: '' }] })));
   }
   function spalteEntfernen(j: number) {
@@ -151,12 +166,36 @@ export function ErnteSammel() {
     setZeilen(zeilen.map((z, k) => (k === i ? { ...z, werte: z.werte.map((w, l) => (l === j ? { ...w, ...teil } : w)) } : z)));
   const aendereDienst = (i: number, teil: Partial<Dienst>) => setDienste(dienste.map((d, k) => (k === i ? { ...d, ...teil } : d)));
 
-  /** kg der Zelle: eingegeben oder aus Ballen × kg je Ballen */
-  const kgVon = (z: Zeile, j: number) => {
-    const kg = zahlAus(z.werte[j]?.kg ?? '');
-    if (kg != null) return kg;
-    const b = zahlAus(z.werte[j]?.ballen ?? '');
-    const je = zahlAus(spalten[j]?.kg_je_ballen ?? '');
+  /** Pro ha oder Total: Menge der Spalte nach Fläche auf die Felder verteilt (Ballen ganzzahlig) */
+  const verteilt = useMemo(
+    () =>
+      spalten.map((s) => {
+        const w = zahlAus(s.wert);
+        if (s.eingabe === 'feld' || w == null) return null;
+        const flaechen = zeilen.map((z) => zahlAus(z.flaeche_ha) ?? 0);
+        const total = s.eingabe === 'ha' ? w * flaechen.reduce((t, f) => t + f, 0) : w;
+        return verteilen(total, flaechen, istBallen(s.form));
+      }),
+    [spalten, zeilen],
+  );
+  /** Ballen der Zelle (nur bei Ballen) */
+  const ballenVon = (z: Zeile, j: number, i: number) => {
+    const s = spalten[j];
+    if (!s || !istBallen(s.form)) return null;
+    if (s.eingabe !== 'feld') return verteilt[j]?.[i] ?? null;
+    return zahlAus(z.werte[j]?.ballen ?? '');
+  };
+  /** kg der Zelle: eingegeben, verteilt oder aus Ballen × kg je Ballen */
+  const kgVon = (z: Zeile, j: number, i = zeilen.indexOf(z)) => {
+    const s = spalten[j];
+    if (!s) return null;
+    if (!istBallen(s.form)) return s.eingabe !== 'feld' ? (verteilt[j]?.[i] ?? null) : zahlAus(z.werte[j]?.kg ?? '');
+    const je = zahlAus(s.kg_je_ballen);
+    const b = ballenVon(z, j, i);
+    if (s.eingabe === 'feld') {
+      const kg = zahlAus(z.werte[j]?.kg ?? '');
+      if (kg != null) return kg;
+    }
     return b != null && je != null ? Math.round(b * je) : null;
   };
 
@@ -171,8 +210,8 @@ export function ErnteSammel() {
       const index: number[] = []; // Spalte → Produktindex in dieser Ernte
       const produkte = [];
       for (const [j, s] of spalten.entries()) {
-        const b = zahlAus(z.werte[j].ballen);
-        const kg = kgVon(z, j);
+        const b = ballenVon(z, j, i);
+        const kg = kgVon(z, j, i);
         if (b == null && kg == null) {
           index.push(-1);
           continue;
@@ -182,7 +221,7 @@ export function ErnteSammel() {
         produkte.push({
           produkt: s.produkt,
           ballen: b,
-          ballenart: b != null ? s.ballenart : null,
+          ballenart: b != null ? s.form : null,
           menge_kg: kg,
           feuchte_prozent: alt?.feuchte_prozent ?? null,
           qualitaet: alt?.qualitaet ?? null,
@@ -204,8 +243,8 @@ export function ErnteSammel() {
         const pname = s.produkt;
         if (z.ernte?.ernte_abnehmer.some((a) => z.ernte!.ernte_produkte.find((p) => p.id === a.produkt_id)?.produkt === pname)) continue;
         if ((s.abgabe === 'Verkauf' || s.abgabe === 'Abgabe') && !s.partner_id) throw new Error(`Bei «${pname}» bitte den Abnehmer wählen.`);
-        const b = zahlAus(z.werte[j].ballen);
-        const kg = kgVon(z, j);
+        const b = ballenVon(z, j, i);
+        const kg = kgVon(z, j, i);
         const p = zahlAus(s.preis);
         const preis =
           s.abgabe !== 'Verkauf' || p == null
@@ -328,22 +367,13 @@ export function ErnteSammel() {
               {zeilen.length} Felder · {summeHa.toLocaleString('de-CH')} ha
             </span>
           </div>
-          <div className="flex flex-wrap gap-2">
-            {aktiveFelder.map((f) => {
-              const an = zeilen.some((z) => z.feld_id === f.id);
-              return (
-                <button
-                  key={f.id}
-                  type="button"
-                  aria-pressed={an}
-                  onClick={() => feldUmschalten(f.id)}
-                  className={`min-h-11 rounded-full border-2 px-4 text-sm font-extrabold ${an ? 'border-hof bg-hof text-white' : 'border-linie bg-white text-text'}`}
-                >
-                  {f.name}
-                </button>
-              );
-            })}
-          </div>
+          <FeldWahl
+            felder={aktiveFelder}
+            stichtag={datum}
+            gewaehlt={(id) => zeilen.some((z) => z.feld_id === id)}
+            onUmschalten={feldUmschalten}
+            onGruppe={felderSetzen}
+          />
         </section>
       )}
 
@@ -381,17 +411,50 @@ export function ErnteSammel() {
                 </select>
               </label>
               <label className="feld-label">
-                Ballenart
-                <select className="eingabe" value={s.ballenart} onChange={(e) => aendereSpalte(j, { ballenart: e.target.value })}>
-                  {BALLENARTEN.map((x) => (
-                    <option key={x}>{x}</option>
+                Wie geerntet?
+                <select className="eingabe" value={s.form} onChange={(e) => aendereSpalte(j, { form: e.target.value as Ernteform })}>
+                  {ERNTEFORMEN.map((x) => (
+                    <option key={x.form} value={x.form}>
+                      {x.text}
+                    </option>
                   ))}
                 </select>
               </label>
-              <label className="feld-label">
-                kg je Ballen (optional)
-                <input className="eingabe" inputMode="decimal" value={s.kg_je_ballen} onChange={(e) => aendereSpalte(j, { kg_je_ballen: e.target.value })} placeholder="rechnet kg" />
-              </label>
+              {istBallen(s.form) && (
+                <label className="feld-label">
+                  kg je Ballen
+                  <input className="eingabe" inputMode="decimal" value={s.kg_je_ballen} onChange={(e) => aendereSpalte(j, { kg_je_ballen: e.target.value })} placeholder="z. B. 250" />
+                </label>
+              )}
+              <div className="flex flex-col gap-1.5 sm:col-span-4">
+                <span className="feld-label">Menge eingeben</span>
+                <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#E7E1D0] p-1" role="group" aria-label="Menge eingeben als">
+                  {(
+                    [
+                      ['total', 'Total'],
+                      ['ha', 'pro ha'],
+                      ['feld', 'je Feld'],
+                    ] as const
+                  ).map(([e, text]) => (
+                    <button
+                      key={e}
+                      type="button"
+                      aria-pressed={s.eingabe === e}
+                      onClick={() => aendereSpalte(j, { eingabe: e })}
+                      className={`min-h-10 rounded-lg text-sm font-extrabold ${s.eingabe === e ? 'bg-white text-hof shadow-sm' : 'text-[#4D5B50]'}`}
+                    >
+                      {text}
+                    </button>
+                  ))}
+                </div>
+                {s.eingabe !== 'feld' && (
+                  <label className="feld-label">
+                    {istBallen(s.form) ? s.form : 'kg'} {s.eingabe === 'ha' ? 'pro ha' : 'total, alle Felder'}
+                    <input className="eingabe" inputMode="decimal" value={s.wert} onChange={(e) => aendereSpalte(j, { wert: e.target.value })} />
+                    <span className="text-xs font-normal text-leise">Wird nach Fläche auf die Felder verteilt{istBallen(s.form) ? ' (ganze Ballen)' : ''}.</span>
+                  </label>
+                )}
+              </div>
               <label className="feld-label">
                 {bearbeiten ? 'Abgabe (wo noch keine)' : 'Alles geht an'}
                 <select className="eingabe" value={s.abgabe} onChange={(e) => aendereSpalte(j, { abgabe: e.target.value as Abgabemodus })}>
@@ -498,35 +561,52 @@ export function ErnteSammel() {
                       onChange={(e) => setZeilen(zeilen.map((x, k) => (k === i ? { ...x, flaeche_ha: e.target.value } : x)))}
                     />
                   </label>
-                  {spalten.map((s, j) => (
-                    <div key={j} className="contents">
-                      <label className="feld-label">
-                        {s.produkt} Ballen
-                        <input className="eingabe" inputMode="numeric" value={z.werte[j]?.ballen ?? ''} onChange={(e) => aendereWert(i, j, { ballen: e.target.value })} />
-                      </label>
-                      <label className="feld-label">
-                        {s.produkt} kg
-                        <input
-                          className="eingabe"
-                          inputMode="decimal"
-                          value={z.werte[j]?.kg ?? ''}
-                          onChange={(e) => aendereWert(i, j, { kg: e.target.value })}
-                          placeholder={kgVon(z, j) != null && !z.werte[j]?.kg ? `≈ ${zahl(kgVon(z, j)!)}` : ''}
-                        />
-                      </label>
-                    </div>
-                  ))}
+                  {spalten.map((s, j) => {
+                    const b = ballenVon(z, j, i);
+                    const kg = kgVon(z, j, i);
+                    if (s.eingabe !== 'feld')
+                      return (
+                        <span key={j} className="col-span-1 flex flex-col justify-center text-sm sm:col-span-2">
+                          <span className="text-xs font-bold text-leise">{s.produkt}</span>
+                          <strong className="text-hof">
+                            {b != null ? `${zahl(b)} ${s.form}` : ''}
+                            {b != null && kg != null ? ' · ' : ''}
+                            {kg != null ? `${zahl(kg)} kg` : b == null ? '–' : ''}
+                          </strong>
+                        </span>
+                      );
+                    return (
+                      <div key={j} className="contents">
+                        {istBallen(s.form) && (
+                          <label className="feld-label">
+                            {s.produkt} {s.form}
+                            <input className="eingabe" inputMode="numeric" value={z.werte[j]?.ballen ?? ''} onChange={(e) => aendereWert(i, j, { ballen: e.target.value })} />
+                          </label>
+                        )}
+                        <label className="feld-label">
+                          {s.produkt} kg{istBallen(s.form) ? ' (optional)' : ''}
+                          <input
+                            className="eingabe"
+                            inputMode="decimal"
+                            value={z.werte[j]?.kg ?? ''}
+                            onChange={(e) => aendereWert(i, j, { kg: e.target.value })}
+                            placeholder={kg != null && !z.werte[j]?.kg ? `≈ ${zahl(kg)}` : ''}
+                          />
+                        </label>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             );
           })}
           <div className="flex flex-col gap-1 border-t-2 border-hof pt-2 text-sm font-extrabold text-hof">
             {spalten.map((s, j) => {
-              const b = zeilen.reduce((t, z) => t + (zahlAus(z.werte[j]?.ballen ?? '') ?? 0), 0);
-              const kg = zeilen.reduce((t, z) => t + (kgVon(z, j) ?? 0), 0);
+              const b = zeilen.reduce((t, z, i) => t + (ballenVon(z, j, i) ?? 0), 0);
+              const kg = zeilen.reduce((t, z, i) => t + (kgVon(z, j, i) ?? 0), 0);
               return (
                 <span key={j}>
-                  Total {s.produkt}: {b ? `${zahl(b)} Ballen` : ''}
+                  Total {s.produkt}: {b ? `${zahl(b)} ${s.form}` : ''}
                   {b && kg ? ' · ' : ''}
                   {kg ? `${zahl(kg)} kg` : ''}
                   {summeHa > 0 && b ? ` · ${(b / summeHa).toFixed(1)} Ballen/ha` : ''}

@@ -16,6 +16,7 @@ import { ErnteWeiter } from '../components/ErnteWeiter';
 import { ernteLink } from '../lib/ernteWeiter';
 import { bffHinweise } from '../lib/bff';
 import { NEU, NeuerArtikelDialog } from '../components/Schnellanlage';
+import { FeldWahl } from '../components/FeldWahl';
 
 /** Auswahl nach Gruppen; Saat, Düngung und Pflanzenschutz teilen sich eine Zeile, «Andere» kommt zur Pflege */
 const AUSWAHL: { name: string; arten: Arbeitsart[] }[] = [
@@ -63,6 +64,7 @@ export function Erfassen() {
   const [mitMittel, setMitMittel] = useState(true);
   const [neuerArtikelFuer, setNeuerArtikelFuer] = useState<number | null>(null);
   const [mehr, setMehr] = useState(false);
+  const [teilOffen, setTeilOffen] = useState(false);
   const [dauer, setDauer] = useState('');
   const [maschine, setMaschine] = useState('');
   const [geraet, setGeraet] = useState('');
@@ -352,40 +354,39 @@ export function Erfassen() {
               {Object.keys(gewaehlt).length} Felder · {ha(flaecheM2)}
             </span>
           </div>
-          <div className="flex flex-wrap gap-2">
-            {aktiveFelder.map((f) => {
-              const an = f.id in gewaehlt;
-              return (
-                <button
-                  key={f.id}
-                  type="button"
-                  aria-pressed={an}
-                  onClick={() => feldUmschalten(f.id)}
-                  className={`flex min-h-11 items-center gap-2 rounded-full border-2 pl-1.5 pr-4 text-sm font-extrabold ${
-                    an ? 'border-hof bg-hof text-white' : 'border-linie bg-white text-text'
-                  }`}
-                >
-                  <span
-                    className={`flex h-7 min-w-7 items-center justify-center rounded-full px-1.5 text-xs ${an ? 'bg-white text-hof' : 'bg-hof-hell text-hof'}`}
-                  >
-                    {f.feldnummer}
-                  </span>
-                  {f.name}
-                </button>
-              );
-            })}
-            {aktiveFelder.length === 0 && (
-              <Link to="/felder/neu" className="text-sm font-bold">
-                Zuerst ein Feld anlegen
-              </Link>
-            )}
-          </div>
+          {aktiveFelder.length > 0 ? (
+            <FeldWahl
+              felder={aktiveFelder}
+              stichtag={datum}
+              gewaehlt={(fid) => fid in gewaehlt}
+              onUmschalten={feldUmschalten}
+              onGruppe={(ids, an) =>
+                setGewaehlt((g) => {
+                  const n = { ...g };
+                  for (const fid of ids) {
+                    if (an && !(fid in n)) n[fid] = '';
+                    if (!an) delete n[fid];
+                  }
+                  return n;
+                })
+              }
+            />
+          ) : (
+            <Link to="/felder/neu" className="text-sm font-bold">
+              Zuerst ein Feld anlegen
+            </Link>
+          )}
           {Object.keys(gewaehlt).length > 0 && (
             <div className="flex flex-col gap-1">
               <HinweisListe hinweise={(hinweise.data ?? []).filter((h) => h.feld_id in gewaehlt && h.art !== 'Info')} />
             </div>
           )}
-          {Object.keys(gewaehlt).length > 0 && mehr && (
+          {Object.keys(gewaehlt).length > 0 && !teilOffen && !Object.values(gewaehlt).some(Boolean) && (
+            <button type="button" className="inline-flex min-h-10 items-center self-start text-sm font-extrabold text-hof" onClick={() => setTeilOffen(true)}>
+              + Nur Teilfläche bearbeitet?
+            </button>
+          )}
+          {Object.keys(gewaehlt).length > 0 && (teilOffen || Object.values(gewaehlt).some(Boolean)) && (
             <div className="karte flex flex-col gap-2">
               <span className="text-xs font-bold text-leise">Nur Teilfläche bearbeitet? (leer = ganzes Feld)</span>
               {Object.entries(gewaehlt).map(([fid, teil]) => {
@@ -408,6 +409,7 @@ export function Erfassen() {
         </section>
 
         <section className="karte flex flex-col gap-3">
+          <h2 className="m-0 text-[15px] font-extrabold text-[#3E4C41]">3 · Wann?</h2>
           <div className="grid grid-cols-2 gap-3">
             <label className="feld-label">
               Datum
@@ -439,7 +441,12 @@ export function Erfassen() {
               {vorgaenger && <span className="text-xs font-normal text-leise">Diese Arbeit kann erst erledigt werden, wenn «{vorgaenger.arbeitsart}» erledigt ist.</span>}
             </label>
           )}
-          {mittelMoeglich && (
+        </section>
+
+        {mittelMoeglich && (
+        <section className="karte flex flex-col gap-3">
+          <h2 className="m-0 text-[15px] font-extrabold text-[#3E4C41]">4 · Womit und wie viel?</h2>
+          {(
             <label className="flex min-h-11 items-center gap-2 text-sm font-extrabold">
               <input type="checkbox" className="h-5 w-5 accent-hof" checked={mitMittel} onChange={(e) => setMitMittel(e.target.checked)} />
               Betriebsmittel angeben ({kategorie ?? 'Saatgut, Dünger …'})
@@ -447,7 +454,6 @@ export function Erfassen() {
           )}
           {zeigeMittel && (
             <div className="flex flex-col gap-3">
-              <h2 className="m-0 text-[15px] font-extrabold text-[#3E4C41]">3 · Womit und wie viel?</h2>
               {mittel.map((m, i) => {
                 const art = lager.data?.find((a) => a.id === m.artikel_id);
                 const proHa = zahlAus(m.menge_je_ha) ?? 0;
@@ -532,9 +538,13 @@ export function Erfassen() {
               + weiteres Mittel
             </button>
           )}
+        </section>
+        )}
+
+        <section className={mehr ? 'karte flex flex-col gap-3' : 'flex flex-col'}>
           {!mehr && (
             <button type="button" className="inline-flex min-h-10 items-center self-start text-sm font-extrabold text-hof" onClick={() => setMehr(true)}>
-              + {geplant ? 'Dauer, Maschine, Person, Lohnunternehmen, ' : ''}Teilfläche, Bemerkung
+              + {geplant ? 'Dauer, Maschine, Person, Lohnunternehmen, ' : ''}Bemerkung{arbeitsart === 'Düngen' ? ', Ausbringung' : ''}
             </button>
           )}
           {mehr && (
@@ -606,7 +616,7 @@ export function Erfassen() {
 
         {!geplant && (
           <section className="karte flex flex-col gap-3">
-            <h2 className="m-0 text-[15px] font-extrabold text-[#3E4C41]">{zeigeMittel ? '4' : '3'} · Wer, wie lange, womit, Beobachtungen?</h2>
+            <h2 className="m-0 text-[15px] font-extrabold text-[#3E4C41]">{mittelMoeglich ? '5' : '4'} · Wer, wie lange, womit?</h2>
             <label className="feld-label">
               Ausgeführt durch
               <select className="eingabe" value={partnerId} onChange={(e) => setPartnerId(e.target.value)}>
@@ -732,7 +742,11 @@ export function Erfassen() {
       {darfAendern && (
         <div className="fixed inset-x-0 bottom-0 z-10 bg-grund/95 px-4 pb-[max(16px,env(safe-area-inset-bottom))] pt-3 md:static md:bg-transparent md:p-0">
           <button className="knopf h-14 w-full text-lg" disabled={speichert}>
-            {speichert ? 'Speichere …' : 'Speichern'}
+            {speichert
+              ? 'Speichere …'
+              : Object.keys(gewaehlt).length
+                ? `Speichern · ${Object.keys(gewaehlt).length} ${Object.keys(gewaehlt).length === 1 ? 'Feld' : 'Felder'} · ${ha(flaecheM2)}`
+                : 'Speichern'}
           </button>
         </div>
       )}
